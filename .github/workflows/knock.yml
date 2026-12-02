@@ -1,0 +1,60 @@
+# 云端「敲门器」——跑在 GitHub 的服务器上，完全免费、完全不依赖本机
+# 作用：定时请求监控应用，让 scale-to-zero 容器保持清醒并推进任务调度
+# 部署：把本文件放到任意 GitHub 仓库的 .github/workflows/knock.yml（public 仓库 Actions 免费）
+#
+# 免配置降级：默认不需要任何 Secrets，直接打 /status（该端点无需 key，
+#   内部同样 kickAutopilot + 3.5h 补跑）。若仓库里配了 RUN_KEY / SHARECODE
+#   两个 Secrets，则自动升级为 /autopilot 完整调度。
+name: knock
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # 每 10 分钟一轮（GitHub 免费版最短 5 分钟，高峰会推迟几分钟）
+  workflow_dispatch:          # 支持手动点一下立即验证
+
+permissions:
+  contents: write
+
+jobs:
+  knock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # 一轮里连续敲 8 次（每 70 秒一次），等效「每分钟一次敲门」，
+      # 足够让容器保持清醒、并把积压任务逐个排空。
+      - name: 连续敲门
+        env:
+          RUN_KEY: ${{ secrets.RUN_KEY }}
+          SHARECODE: ${{ secrets.SHARECODE }}
+        run: |
+          BASE="https://on-deals-dashboard.app.workbuddy.host"
+          if [ -n "$RUN_KEY" ] && [ -n "$SHARECODE" ]; then
+            URL="$BASE/autopilot?key=$RUN_KEY&sharecode=$SHARECODE&src=gha"
+            echo "mode=autopilot(with secrets)"
+          else
+            URL="$BASE/status?sharecode=USIID3HLR6&src=gha"
+            echo "mode=status(fallback, no secret needed)"
+          fi
+          for i in $(seq 1 8); do
+            printf 'knock %s %s -> ' "$i" "$(date -u +%H:%M:%S)"
+            curl -s -m 60 "$URL" | head -c 200 || true
+            printf '\n'
+            sleep 70
+          done
+
+      # 每天留一次提交，避免仓库连续 60 天无活动导致定时任务被自动停用
+      - name: 保活
+        run: |
+          H=$(date -u +%H)
+          if [ "$H" = "03" ]; then
+            date -u > .keepalive
+            git config user.name keepalive
+            git config user.email keepalive@users.noreply.github.com
+            git add .keepalive
+            git commit -m "keepalive $(date -u +%F)" || true
+            git push || true
+          else
+            echo "非保活时段，跳过提交"
+          fi
